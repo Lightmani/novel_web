@@ -15,6 +15,7 @@ import json
 import math
 import os
 import re
+import sqlite3
 import sys
 import threading
 import time
@@ -24,6 +25,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, urlencode, urlsplit
 
 from . import textproc as tp
+from .fulltext import SIZE_RATIO
+from .library import RANDOM_MIN, SORTS
 
 STATIC_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), 'static')
 STATIC_TYPES = {'.css': 'text/css; charset=utf-8', '.js': 'text/javascript; charset=utf-8',
@@ -175,6 +178,7 @@ ROUTES = [
     ('POST', r'/history/clear', 'history_clear'),
     ('POST', r'/api/progress', 'api_progress'),
     ('POST', r'/manage/scan', 'manage_scan'),
+    ('POST', r'/manage/index', 'manage_index'),
     ('POST', r'/rules', 'rule_add'),
     ('POST', r'/rules/delete', 'rule_delete'),
 ]
@@ -374,7 +378,8 @@ class App:
         parts = [self.scan_notice(),
                  '<form class="bigsearch" action="/search" role="search">'
                  '<input type="search" name="q" placeholder="在 %d 本书中搜索书名或作者" aria-label="搜索" autofocus>'
-                 '<button type="submit">搜索</button></form>' % total]
+                 '<button type="submit">搜索</button><button type="submit" name="full" value="1">全文</button></form>'
+                 % total]
         recent = lib.recent(8)
         if recent:
             parts.append('<section><h2>继续阅读<a class="more" href="/history">全部</a></h2>'
@@ -396,6 +401,8 @@ class App:
         author = req.query.get('author')
         cat = req.arg('cat').strip() or None
         sort = req.arg('sort')
+        if req.arg('full'):
+            return self.search_text(req, q, cat, sort)
         page = req.int_arg('page')
         total, rows = self.lib.search(q, author=author, cat=cat, sort=sort, page=page, per=PER_PAGE)
         if author is not None:
@@ -414,9 +421,69 @@ class App:
                                                          ' class="on"' if sort == k or (not sort and i == 0) else '',
                                                          label)
                             for i, (k, label) in enumerate(sorts))
-        body = ('<h1>%s</h1><div class="bar"><span>共 %d 本</span><span class="sorts">%s</span></div>%s%s'
-                % (heading, total, sort_html, self.book_list(rows), self.pager(total, page, PER_PAGE, base)))
+        more = ('<p class="m more">以上按书名和作者匹配。<a href="/search?%s">在全文中搜索「%s」</a></p>'
+                % (esc(qs(q=q, cat=cat, full=1)), esc(q)) if q and author is None else '')
+        body = ('<h1>%s</h1><div class="bar"><span>共 %d 本</span><span class="sorts">%s</span></div>%s%s%s'
+                % (heading, total, sort_html, self.book_list(rows), self.pager(total, page, PER_PAGE, base), more))
         return self.page('%s - %s' % (q or author or '全部书籍', self.name), body, q=q)
+
+    def search_text(self, req, q, cat, sort):
+        ft = self.lib.fulltext
+        sort = sort if sort in SORTS else 'added'
+        base = {'q': q, 'cat': cat, 'full': 1}
+        form = ('<form class="bigsearch" action="/search" role="search"><input type="hidden" name="full" value="1">%s'
+                '<input type="search" name="q" value="%s" placeholder="搜索正文，多个词用空格隔开" '
+                'aria-label="全文搜索" required><button type="submit">全文搜索</button></form>'
+                % ('<input type="hidden" name="cat" value="%s">' % esc(cat) if cat else '', esc(q)))
+        head = '<h1>全文搜索%s</h1>%s' % (' <small>（%s）</small>' % esc(cat) if cat else '', form)
+
+        def show(body):
+            return self.page('%s - %s' % (q or '全文搜索', self.name), head + body, q=q)
+
+        if not ft.enabled:
+            return show('<p class="notice">还没有建立全文索引。请到 <a href="/manage#fulltext">管理</a> 页面开启。</p>')
+        st = ft.state
+        note = ('<p class="notice">全文索引更新中：已处理 %d / %d 本，结果可能不全。</p>' % (st['done'], st['total'])
+                if st.get('running') else '')
+        if not q:
+            return show(note)
+        start = req.int_arg('from', 0, lo=0)
+        try:
+            r = ft.search(q.split()[:6], cat=cat, sort=SORTS[sort], start=start)
+        except sqlite3.Error as ex:
+            return show('<p class="notice warn">读取全文索引失败：%s。可以到 <a href="/manage#fulltext">管理</a> '
+                        '页面删除后重建。</p>' % esc(ex))
+        if r is None:
+            return show(note + '<p class="empty">至少要有一个关键词包含连续两个字。</p>')
+        items = ''
+        for book, count, snippets in r['hits']:
+            find = '/book/%d/find?' % book['id']
+            meta = [esc(s) for s in (book['author'], book['category'], fmt_size(book['size'])) if s]
+            meta.append('<a href="%s">共 %d 处</a>' % (esc(find + qs(q=snippets[0][0])), count))
+            items += ('<li><a class="t" href="/book/%d">%s</a><div class="m">%s</div>%s</li>'
+                      % (book['id'], esc(book['title']), ' · '.join(meta),
+                         ''.join('<p class="s"><a href="%s">…%s<mark>%s</mark>%s…</a></p>'
+                                 % (esc(find + qs(q=w, go=1)), esc(a), esc(m), esc(b))
+                                 for w, a, m, b in snippets[:3])))
+        if start == 0 and r['next'] is None:
+            count = '共 %d 本' % len(r['hits'])
+        else:
+            count = '约 %d 本' % r['total']
+        sorts = ''.join('<a href="/search?%s"%s>%s</a>' % (esc(qs(**dict(base, sort=k))),
+                                                          ' class="on"' if k == sort else '', label)
+                        for k, label in (('added', '最近入库'), ('title', '书名'), ('author', '作者'), ('size', '大小')))
+        nav = []
+        if start:
+            nav.append('<a href="/search?%s">回到第一页</a>' % esc(qs(**dict(base, sort=sort))))
+        if r['next'] is not None:
+            nav.append('<a href="/search?%s" rel="next">%s</a>'
+                       % (esc(qs(**dict(base, sort=sort, **{'from': r['next']}))),
+                          '下一页' if r['hits'] else '还没找到，继续查找（已核实 %d / %d 本）' % (r['next'], r['total'])))
+        return show('%s<div class="bar"><span>%s</span><span class="sorts">%s</span></div>%s%s'
+                    % (note, count, sorts, '<ul class="books">%s</ul>' % items if items else
+                       '<p class="empty">%s</p>' % (('没有更多结果了。' if start else '没有找到。') if r['next'] is None
+                       else '这一批候选书里没有命中。'),
+                       '<nav class="pager">%s</nav>' % ''.join(nav) if nav else ''))
 
     def browse(self, req):
         d = req.arg('dir').strip('/')
@@ -436,7 +503,8 @@ class App:
         if d:
             parts.append('<form class="find" action="/search"><input type="hidden" name="cat" value="%s">'
                          '<input type="search" name="q" placeholder="在此分类（含子目录）中搜索" aria-label="分类内搜索">'
-                         '<button type="submit">搜索</button></form>' % esc(d))
+                         '<button type="submit">搜索</button><button type="submit" name="full" value="1">全文</button>'
+                         '</form>' % esc(d))
         if total or not subs:
             parts.append('<h2>本目录下 %d 本</h2>%s%s' % (total, self.book_list(rows, show_cat=False),
                                                      self.pager(total, page, PER_PAGE, {'dir': d})))
@@ -464,7 +532,8 @@ class App:
         return redirect('/history')
 
     def random(self, req):
-        bid = self.lib.random_id()
+        """默认只选不小于 50KB 的书；/random?min=0 不限大小，min 的单位是 KB。"""
+        bid = self.lib.random_id(req.int_arg('min', RANDOM_MIN // 1024, lo=0) * 1024)
         return redirect('/book/%d' % bid if bid else '/')
 
     # ------------------------------------------------------------ 书籍与阅读
@@ -637,10 +706,12 @@ class App:
         hl = req.arg('hl')[:50]
         if hl:
             rx = re.compile('(%s)' % re.escape(hl), re.I)
-            text = ''.join('<p>%s</p>' % ''.join('<mark>%s</mark>' % esc(s) if i % 2 else esc(s)
-                                                 for i, s in enumerate(rx.split(p))) for p in paras)
+
+            def show(s):
+                return ''.join('<mark>%s</mark>' % esc(x) if i % 2 else esc(x) for i, x in enumerate(rx.split(s)))
         else:
-            text = ''.join('<p>%s</p>' % esc(p) for p in paras)
+            show = esc
+        text = ''.join('<p>%s</p>' % show(p) for p in paras)
         prev_url = esc(self.read_url(bid, n - 1)) if n > 1 else ''
         next_url = esc(self.read_url(bid, n + 1)) if n < len(chapters) else ''
         nav = ('<nav class="rnav">%s<a href="/book/%d#toc">目录</a>%s</nav>'
@@ -665,7 +736,7 @@ class App:
                 '<button type="button" data-k="reset">重置</button></div></div>'
                 '<article id="text" class="text" data-book="%d" data-ch="%d" data-prev="%s" data-next="%s">'
                 '%s<h1>%s</h1>%s</article>%s%s'
-                % (bid, esc(book['title']), n, len(chapters), bid, n, prev_url, next_url, vol_html, esc(title),
+                % (bid, esc(book['title']), n, len(chapters), bid, n, prev_url, next_url, vol_html, show(title),
                    text or '<p class="empty">（本章无内容）</p>', nav,
                    '<link rel="prefetch" href="%s">' % next_url if next_url else ''))
         # 章节页只取决于文件内容与替换规则（进度由 JS 另行上报；规则变更会改变链接里的版本号），
@@ -680,6 +751,9 @@ class App:
         q = req.arg('q').strip()[:50]
         if not q:
             return redirect('/book/%d' % book['id'])
+        if req.arg('go'):  # 从全文搜索结果过来：直接跳到第一处命中
+            hits, _ = self.lib.find_in_book(book, toc, q, limit=1)
+            return redirect(self.read_url(book['id'], hits[0][0] + 1, hl=q) if hits else '/book/%d' % book['id'])
         hits, more = self.lib.find_in_book(book, toc, q)
         items = ''.join('<li><a href="%s">%s</a><p>…%s<mark>%s</mark>%s…</p></li>'
                         % (esc(self.read_url(book['id'], i + 1, hl=q)), esc(t), esc(a), esc(m), esc(b))
@@ -767,15 +841,59 @@ class App:
         rules = ('<h2>全站替换规则</h2>%s<p class="m">在任意书籍详情页的「内容替换」中添加，范围选「全站」。'
                  '同一原文若某本书另有专属规则，该书以专属规则为准。</p>'
                  % ('<ul class="rlist">%s</ul>' % glob if glob else '<p>暂无。</p>'))
+        ix = self.lib.fulltext.state
         body = ('<h1>管理</h1><dl class="kv"><dt>书库目录</dt><dd>%s</dd><dt>书籍</dt><dd>%d 本 · %s</dd>'
                 '<dt>已解析目录</dt><dd>%d 本（打开过的书才会解析）</dd><dt>数据库</dt><dd>%s · %s</dd>'
                 '<dt>上次扫描完成</dt><dd>%s</dd></dl><h2>扫描书库</h2>%s'
                 '<form method="post" action="/manage/scan"><button type="submit" class="btn pri"%s>重新扫描</button>'
-                '</form><p class="m">增量扫描：只处理新增、改动、移动和删除的文件。</p>%s%s'
+                '</form><p class="m">增量扫描：只处理新增、改动、移动和删除的文件。</p>%s%s%s'
                 % (esc(self.lib.root), s['books'], fmt_size(s['bytes']), s['parsed'], esc(self.lib.db_path),
                    fmt_size(s['dbsize']), fmt_time(s['last_scan']) or '从未', scan,
-                   ' disabled' if st.get('running') else '', rules, logout))
-        return self.page('管理 - ' + self.name, body, refresh=2 if st.get('running') else 0)
+                   ' disabled' if st.get('running') else '', self.fulltext_box(s['bytes']), rules, logout))
+        return self.page('管理 - ' + self.name, body,
+                         refresh=2 if st.get('running') else 5 if ix.get('running') else 0)
+
+    def fulltext_box(self, lib_bytes):
+        ft = self.lib.fulltext
+        st = ft.state
+        head = '<h2 id="fulltext">全文索引</h2>'
+        if not ft.available:
+            return head + '<p>不可用：当前 Python 自带的 SQLite 没有编译 FTS5 模块。</p>'
+
+        def button(on, label, cls=''):
+            return ('<form method="post" action="/manage/index"><input type="hidden" name="on" value="%d">'
+                    '<button type="submit" class="btn%s">%s</button></form>' % (on, cls, label))
+
+        err = '<p class="notice warn">%s</p>' % esc(st['error']) if st.get('error') else ''
+        if not ft.enabled:
+            return ('%s%s<p>开启后可以搜索所有书的正文。索引在后台建立，预计占用 %s ~ %s 磁盘空间'
+                    '（短篇越多占比越高），之后每次扫描自动更新。</p>%s'
+                    % (head, err, fmt_size(int(lib_bytes * SIZE_RATIO[0])), fmt_size(int(lib_bytes * SIZE_RATIO[1])),
+                       button(1, '建立全文索引', ' pri')))
+        try:
+            s = ft.status()
+        except sqlite3.Error as ex:  # 索引文件损坏：仍要给出删除按钮
+            return '%s<p class="notice warn">读取全文索引失败：%s。删除后可以重建。</p>%s' % (
+                head, esc(ex), button(0, '删除全文索引'))
+        if st.get('running'):
+            info = ('<p class="notice">索引更新中：已处理 %d / %d 本。可以照常阅读和搜索，只是结果暂时不全。</p>'
+                    % (st['done'], st['total']))
+        else:
+            info = '<p class="m">每次扫描书库后自动更新。删除索引不影响书籍、书架和进度，随时可以重建。</p>'
+            if st.get('skipped'):
+                info = '<p class="notice warn">有 %d 本书无法读取，未收录。</p>' % st['skipped'] + info
+        return '%s%s<p>已收录 %d 本，占用 %s。</p>%s%s' % (head, err, s['docs'], fmt_size(s['bytes']), info,
+                                                   button(0, '删除全文索引'))
+
+    def manage_index(self, req):
+        ft = self.lib.fulltext
+        if req.form.get('on') == '1':
+            ft.enable()
+            threading.Thread(target=ft.update, daemon=True, name='index').start()
+            time.sleep(0.2)
+        else:
+            ft.disable()
+        return redirect('/manage#fulltext')
 
     def manage_scan(self, req):
         threading.Thread(target=self.lib.scan, daemon=True, name='scan').start()
