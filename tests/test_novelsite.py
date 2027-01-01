@@ -7,6 +7,7 @@ import shutil
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.error
 import urllib.parse
@@ -14,8 +15,9 @@ import urllib.request
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 
+from novelsite import fulltext  # noqa: E402
 from novelsite import textproc as tp  # noqa: E402
-from novelsite.library import Library  # noqa: E402
+from novelsite.library import RANDOM_MIN, Library  # noqa: E402
 from novelsite.web import App, make_server  # noqa: E402
 
 PROSE = '　　他看着远处的山峰，心中不由得生出一股豪情。这一路走来，经历了太多的风风雨雨，可是他从来没有想过放弃。'
@@ -248,6 +250,144 @@ class TestScanMeta(TempDirCase):
         lib.conn.close()
 
 
+class TestRandom(TempDirCase):
+    def make(self, sizes):
+        for i, n in enumerate(sizes):
+            self.write('lib/%d_书%d.txt' % (i, i), b'a' * n)
+        lib = Library(os.path.join(self.dir, 'db.sqlite'), os.path.join(self.dir, 'lib'))
+        self.addCleanup(lib.conn.close)
+        lib.scan()
+        return lib, {r['id']: r['size'] for r in lib.query('SELECT id, size FROM books')}
+
+    def test_default_picks_only_large_books_evenly(self):
+        lib, sizes = self.make([100] * 20 + [RANDOM_MIN - 1, RANDOM_MIN, RANDOM_MIN * 2] + [100] * 20)
+        got = [sizes[lib.random_id()] for _ in range(300)]
+        self.assertEqual(set(got), {RANDOM_MIN, RANDOM_MIN * 2})  # 「以上」含 50KB 整
+        self.assertTrue(90 < got.count(RANDOM_MIN) < 210, got.count(RANDOM_MIN))  # 等概率，与 id 间隔无关
+        self.assertIn(100, {sizes[lib.random_id(0)] for _ in range(50)})
+
+    def test_falls_back_when_no_large_book(self):
+        lib, sizes = self.make([100, 200])
+        self.assertIn(lib.random_id(), sizes)
+        lib.execute('DELETE FROM books')
+        self.assertIsNone(lib.random_id())
+
+
+class TestFullText(TempDirCase):
+    def setUp(self):
+        super().setUp()
+        self.write('lib/甲/1_简体.txt', '第1章 初见\n小琳走了很远的路，Hello World。\n'.encode('utf-8'))
+        self.write('lib/甲/2_国标.txt', ('第1章 重逢\n小琳走了回来，看见山峰。\n' + PROSE).encode('gb18030'))
+        self.write('lib/乙/3_繁体.txt', (TRAD * 5 + '\n小琳走了進來。\n').encode('cp950'))
+        self.write('lib/乙/4_宽字符.txt', codecs.BOM_UTF16_LE + '小琳走了出去。\n'.encode('utf-16-le'))
+        self.write('lib/乙/5_误报.txt', '小琳。琳走。走了。\n'.encode('utf-8'))  # 含全部相邻两字，但没有这个词组
+        self.lib = Library(os.path.join(self.dir, 'db.sqlite'), os.path.join(self.dir, 'lib'))
+        self.lib.scan()
+        self.ft = self.lib.fulltext
+        self.ft.enable()
+        self.ft.update()
+        self.assertEqual(self.ft.state['error'], '')
+
+    def tearDown(self):
+        self.ft.close()
+        self.lib.conn.close()
+        super().tearDown()
+
+    def find(self, q, **kw):
+        r = self.ft.search(q.split(), **kw)
+        return None if r is None else sorted(b['title'] for b, _, _ in r['hits'])
+
+    def test_matches(self):
+        self.assertEqual(self.find('小琳走了'), ['国标', '宽字符', '简体', '繁体'])  # 各种编码；误报被核实剔除
+        self.assertEqual(self.find('小琳'), ['国标', '宽字符', '简体', '繁体', '误报'])  # 两个字的词
+        self.assertEqual(self.find('hello'), ['简体'])  # 不分大小写
+        self.assertEqual(self.find('小琳 山峰'), ['国标'])  # 多个词同时出现
+        self.assertEqual(self.find('小琳 峰'), ['国标'])  # 单个字靠读原文核实
+        self.assertEqual(self.find('的路，hello'), ['简体'])  # 词里可以有标点
+        self.assertEqual(self.find('小琳走了', cat='甲'), ['国标', '简体'])
+        self.assertEqual(self.find('没有这句话'), [])
+        self.assertIsNone(self.find('琳'))  # 至少要有连续两个字
+        _, count, snippets = self.ft.search(['小琳'], cat='甲', sort='title')['hits'][0]
+        self.assertEqual((count, snippets[0][2]), (1, '小琳'))
+
+    def test_paging(self):
+        seen, start = [], 0
+        while start is not None:
+            r = self.ft.search(['小琳'], start=start, per=2)
+            seen += [b['title'] for b, _, _ in r['hits']]
+            start = r['next']
+        self.assertEqual(len(seen), 5)
+        self.assertEqual(len(set(seen)), 5)
+
+    def test_follows_scan(self):
+        self.write('lib/甲/1_简体.txt', '改写之后只剩山峰。\n'.encode('utf-8'))
+        os.remove(os.path.join(self.dir, 'lib', '乙', '4_宽字符.txt'))
+        self.write('lib/丙/6_新书.txt', '小琳走了。\n'.encode('utf-8'))
+        self.lib.scan()
+        self.assertEqual(self.ft.state['done'], 2)  # 只处理新增和改动的
+        self.assertEqual(self.find('小琳走了'), ['国标', '新书', '繁体'])
+        self.assertEqual(self.find('山峰'), ['国标', '简体'])
+        self.assertEqual(self.ft.status()['docs'], 5)
+
+    def test_replace_rules(self):
+        ids = {r['title']: r['id'] for r in self.lib.query('SELECT id, title FROM books')}
+        self.lib.add_rule(ids['简体'], '小琳', '阿月')
+        self.assertEqual(self.find('阿月走了'), ['简体'])  # 看到什么就搜什么，不需要重建索引
+        self.assertNotIn('简体', self.find('小琳走了'))
+        self.lib.add_rule(None, '山峰', '大海')
+        self.assertEqual(self.find('看见大海'), ['国标'])
+        self.assertEqual(self.find('山峰'), [])
+
+    def test_deleting_rule_joins_words(self):
+        self.write('lib/丁/7_夹字.txt', '阿【广告】花来了。甲x乙丙。\n'.encode('utf-8'))
+        self.lib.scan()
+        self.assertEqual(self.find('阿花来了'), [])
+        self.lib.add_rule(None, '【广告】', '')
+        self.assertEqual(self.find('阿花来了'), ['夹字'])  # 删掉中间的字后才连成的词
+        self.lib.add_rule(None, 'x', '')  # 单字规则用不上索引，退回逐本核实，仍不能漏
+        self.assertEqual(self.find('甲乙丙'), ['夹字'])
+
+    def test_long_text_without_newline(self):
+        n = fulltext.BLOCK * 8 // 3  # 正好在「断块」处放关键词
+        for shift in range(-2, 2):
+            self.write('lib/丁/8_长行.txt', ('啊' * (n + shift) + '断点' + '啊' * n).encode('utf-8'))
+            tokens = fulltext.book_tokens(os.path.join(self.dir, 'lib', '丁', '8_长行.txt'))
+            self.assertLessEqual({'啊断', '断点', '点啊'}, tokens)
+
+    def test_indexing_does_not_lock_main_database(self):
+        real = fulltext.book_tokens
+
+        def tokens(*a):
+            self.lib.conn.execute('PRAGMA busy_timeout=200')
+            self.lib.meta_set('probe', '1')  # 建索引的事务进行中，保存进度等写操作必须照常成功
+            return real(*a)
+        for i in range(3):
+            self.write('lib/丁/%d_新%d.txt' % (i, i), '新的内容。\n'.encode('utf-8'))
+        fulltext.book_tokens = tokens
+        try:
+            self.lib.scan()
+        finally:
+            fulltext.book_tokens = real
+        self.assertEqual((self.ft.state['error'], self.ft.state['done']), ('', 3))
+
+    def test_disable_removes_file(self):
+        self.assertTrue(os.path.exists(self.ft.path))
+        self.ft.disable()
+        self.lib.scan()
+        self.assertFalse(os.path.exists(self.ft.path))
+        again = Library(self.lib.db_path, self.lib.root)  # 重启后仍是关闭状态
+        self.assertFalse(again.fulltext.enabled)
+        again.conn.close()
+
+    def test_rebuilds_when_mostly_garbage(self):
+        conn = self.ft._open()
+        conn.execute("UPDATE sqlite_sequence SET seq=5000 WHERE name='docs'")
+        conn.close()
+        self.ft.update()
+        self.assertEqual((self.ft.state['done'], self.ft.state['error']), (5, ''))
+        self.assertEqual(len(self.find('小琳')), 5)
+
+
 class TestWeb(TempDirCase):
     password = ''
     allowed_hosts = ()
@@ -268,6 +408,7 @@ class TestWeb(TempDirCase):
     def tearDown(self):
         self.srv.shutdown()
         self.srv.server_close()
+        self.lib.fulltext.close()
         self.lib.conn.close()
         super().tearDown()
 
@@ -340,6 +481,54 @@ class TestWebNoPassword(TestWeb):
         bid = self.book_id('测试之书')
         _, body, _ = self.req('/book/%d/find?q=%s' % (bid, urllib.request.quote('豪情')))
         self.assertIn('共 18 处', body)
+
+    def test_find_in_book_matches_chapter_titles(self):
+        bid = self.book_id('测试之书')
+        _, body, _ = self.get('/book/%d/find?q=标题3' % bid)
+        self.assertIn('共 1 处', body)
+        status, _, headers = self.get('/book/%d/find?q=标题3&go=1' % bid)
+        self.assertEqual(status, 303)
+        _, body, _ = self.req(headers['Location'])
+        self.assertIn('<h1>第3章 <mark>标题3</mark></h1>', body)
+
+    def test_fulltext_search(self):
+        bid = self.book_id('测试之书')
+        self.assertIn('还没有建立全文索引', self.get('/search?full=1&q=豪情')[1])
+        self.assertIn('建立全文索引', self.get('/manage')[1])
+        self.assertEqual(self.req('/manage/index', b'on=1', {'Origin': 'http://evil.example'})[0], 403)
+        self.assertFalse(self.lib.fulltext.enabled)
+        self.assertEqual(self.req('/manage/index', b'on=1', {'Origin': self.base})[0], 303)
+        for _ in range(100):
+            if self.lib.fulltext.state.get('finished'):
+                break
+            time.sleep(0.05)
+        self.assertIn('已收录 2 本', self.get('/manage')[1])
+        _, body, _ = self.get('/search?full=1&q=一股豪情')
+        self.assertIn('共 2 本', body)
+        self.assertIn('<mark>一股豪情</mark>', body)
+        self.assertIn('&lt;b onmouseover=alert(1)&gt;', body)
+        self.assertNotIn('<b onmouseover', body)
+        self.assertNotIn('<script>', self.get('/search?full=1&q=<script>alert')[1])
+        link = '/book/%d/find?q=%s&amp;go=1' % (bid, urllib.parse.quote('一股豪情'))
+        self.assertIn(link, body)
+        status, _, headers = self.req(link.replace('&amp;', '&'))
+        self.assertEqual(status, 303)
+        self.assertIn('<mark>一股豪情</mark>', self.req(headers['Location'])[1])
+        self.assertIn('连续两个字', self.get('/search?full=1&q=豪')[1])
+        self.assertIn('没有找到', self.get('/search?full=1&q=绝无此句')[1])
+        self.lib.fulltext.close()
+        with open(self.lib.fulltext.path, 'wb') as f:
+            f.write(b'broken' * 1000)
+        self.assertIn('读取全文索引失败', self.get('/search?full=1&q=豪情')[1])
+        self.assertIn('删除全文索引', self.get('/manage')[1])  # 索引损坏时仍能从页面上删掉
+        self.assertEqual(self.req('/manage/index', b'on=0', {'Origin': self.base})[0], 303)
+        self.assertFalse(os.path.exists(self.lib.fulltext.path))
+
+    def test_random_redirects(self):
+        for path in ('/random', '/random?min=0', '/random?min=x'):
+            status, _, headers = self.req(path)
+            self.assertEqual(status, 303)
+            self.assertIn('/book/', headers['Location'])
 
     # ---- 内容替换
     def add_rule(self, bid, src, dst, scope='book', origin=True):

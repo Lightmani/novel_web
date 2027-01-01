@@ -36,6 +36,15 @@ def _log_scan(st):
              (st['finished'] or 0) - st['started']), file=sys.stderr)
 
 
+def _log_index(st):
+    if st.get('error'):
+        print('[index] ' + st['error'], file=sys.stderr)
+    elif st.get('finished'):
+        print('[index] 全文索引已更新：处理 %d 本%s，用时 %.1f 秒'
+              % (st['done'], '，跳过 %d 本（无法读取）' % st['skipped'] if st['skipped'] else '',
+                 st['finished'] - st['started']), file=sys.stderr)
+
+
 def cmd_serve(args):
     pw = _password(args)
     loop = _is_loopback(args.host)
@@ -52,7 +61,10 @@ def cmd_serve(args):
               allowed_hosts=hosts)
     srv = make_server(app, args.host, args.port)
     if not args.no_scan:
-        threading.Thread(target=lib.scan, kwargs={'log': _log_scan}, daemon=True, name='scan').start()
+        def job():
+            lib.scan(log=_log_scan)
+            _log_index(lib.fulltext.state)
+        threading.Thread(target=job, daemon=True, name='scan').start()
     shown = '[%s]' % args.host if ':' in args.host else args.host
     print('novelsite %s  http://%s:%d/\n  书库：%s\n  数据库：%s\n  密码：%s'
           % (__version__, shown, args.port, lib.root, os.path.abspath(args.db), '已启用' if pw else '未启用'),
@@ -79,9 +91,13 @@ def cmd_scan(args):
         if tty and st.get('running'):
             sys.stderr.write('\r[scan] %s：已发现 %d，已处理 %d / %d   '
                              % (st['phase'], st['found'], st['done'], st['total']))
+        ix = lib.fulltext.state
+        if tty and ix.get('running'):
+            sys.stderr.write('\r[index] 全文索引：已处理 %d / %d   ' % (ix['done'], ix['total']))
     if tty:
         sys.stderr.write('\n')
     _log_scan(lib.scan_state)
+    _log_index(lib.fulltext.state)
     return 1 if lib.scan_state.get('error') else 0
 
 

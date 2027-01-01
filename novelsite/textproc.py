@@ -399,20 +399,24 @@ def split_large(f, chapters, enc, has_heads):
     return out
 
 
+def file_encoding(f, size, enc_hint=''):
+    """判断已打开文件的编码，返回 (encoding, bom_len)。章节解析与全文索引共用，保证两边解码一致。"""
+    f.seek(0)
+    sample = f.read(65536)
+    enc, bom = detect_encoding(sample)
+    if not enc and size > len(sample):  # 开头全是 ASCII，再取中段样本
+        f.seek(size // 2)
+        mid = f.read(65536)
+        i = mid.find(b'\n')
+        enc, _ = detect_encoding(mid[i + 1:] if i >= 0 else mid)
+    return enc or enc_hint or 'utf-8', bom
+
+
 def parse_book(path, enc_hint=''):
     """解析整本书，返回 dict(enc, bom, words, chapters, vols)。"""
     size = os.path.getsize(path)
     with open(path, 'rb') as f:
-        sample = f.read(65536)
-        enc, bom = sniff_bom(sample)
-        if not enc:
-            enc, bom = detect_encoding(sample)
-            if not enc and size > len(sample):  # 开头全是 ASCII，再取中段样本
-                f.seek(size // 2)
-                mid = f.read(65536)
-                i = mid.find(b'\n')
-                enc, _ = detect_encoding(mid[i + 1:] if i >= 0 else mid)
-            enc = enc or enc_hint or 'utf-8'
+        enc, bom = file_encoding(f, size, enc_hint)
         segs, words = scan_headings(f, bom, size, enc)
         has_heads = len(segs) > 1
         chapters, vols = build_chapters(segs) if has_heads else ([], [])

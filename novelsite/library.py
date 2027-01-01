@@ -3,7 +3,7 @@
 资源策略：
 - 扫描阶段只 stat 文件 + 读前 4KB（提取作者/简介），十万本也只是几十 MB 的数据库。
 - 章节目录在「第一次打开某本书」时才解析，压缩后存入 toc 表；没读过的书不占空间。
-- 全文检索刻意不做：十万本书的全文索引会和原文一样大。只做书名/作者检索 + 单本书内搜索。
+- 全文索引是可选的，放在独立的数据库文件里（见 fulltext.py）；这里只做书名/作者检索与单本书内搜索。
 """
 
 import bisect
@@ -19,6 +19,7 @@ import zlib
 from collections import OrderedDict
 
 from . import textproc as tp
+from .fulltext import FullText
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS books (
@@ -39,6 +40,7 @@ CREATE INDEX IF NOT EXISTS books_title ON books(title);
 CREATE INDEX IF NOT EXISTS books_author ON books(author);
 CREATE INDEX IF NOT EXISTS books_category ON books(category);
 CREATE INDEX IF NOT EXISTS books_added ON books(added);
+CREATE INDEX IF NOT EXISTS books_size ON books(size);
 CREATE TABLE IF NOT EXISTS toc (
   book_id INTEGER PRIMARY KEY REFERENCES books(id) ON DELETE CASCADE,
   sig TEXT NOT NULL,
@@ -75,6 +77,7 @@ SORTS = {
     'size': 'size DESC, id',
 }
 TOC_CACHE = 32
+RANDOM_MIN = 50 * 1024  # 「随机」默认只选不小于 50KB 的书
 
 
 def connect(path):
@@ -152,6 +155,7 @@ class Library:
         self.scan_state = {'running': False}
         self._rep = None  # {book_id 或 None: Replacer}，规则变更或扫描后置空、懒加载
         self.rules_ver = int(self.meta_get('rules_ver', '0'))
+        self.fulltext = FullText(self)
 
     # ------------------------------------------------------------ 基础查询
     def query(self, sql, args=()):
@@ -197,6 +201,13 @@ class Library:
                 'last_scan': self.meta_get('last_scan')}
 
     # ------------------------------------------------------------ 检索与浏览
+    @staticmethod
+    def category_filter(cat):
+        """限定分类（含子目录）的 SQL 条件与参数。"""
+        if not cat:
+            return '', []
+        return "(category = ? OR category LIKE ? ESCAPE '\\')", [cat, like_escape(cat) + '/%']
+
     def search(self, q='', author=None, cat=None, exact_dir=None, sort='', page=1, per=30):
         where, args = [], []
         for kw in q.split()[:6]:
@@ -206,9 +217,10 @@ class Library:
         if author is not None:
             where.append('author = ?')
             args.append(author)
-        if cat:
-            where.append("(category = ? OR category LIKE ? ESCAPE '\\')")
-            args += [cat, like_escape(cat) + '/%']
+        cond, cargs = self.category_filter(cat)
+        if cond:
+            where.append(cond)
+            args += cargs
         if exact_dir is not None:
             where.append('category = ?')
             args.append(exact_dir)
@@ -241,13 +253,15 @@ class Library:
             agg[child] = agg.get(child, 0) + n
         return sorted(agg.items())
 
-    def random_id(self):
-        r = self.one('SELECT MAX(id) FROM books')
-        if not r or not r[0]:
-            return None
-        r = self.one('SELECT id FROM books WHERE id >= ? ORDER BY id LIMIT 1',
-                     (secrets.randbelow(r[0]) + 1,))
-        return r[0] if r else None
+    def random_id(self, min_size=RANDOM_MIN):
+        """等概率随机一本不小于 min_size 字节的书；一本都没有时退回到全部书籍。"""
+        for lo in (min_size, 0):
+            n = self.one('SELECT COUNT(*) FROM books WHERE size >= ?', (lo,))[0]
+            if n:
+                r = self.one('SELECT id FROM books WHERE size >= ? ORDER BY size LIMIT 1 OFFSET ?',
+                             (lo, secrets.randbelow(n)))
+                return r[0] if r else None
+        return None
 
     def recent(self, limit=20):
         return self.query(
@@ -372,10 +386,11 @@ class Library:
         rep = self.replacer(book['id'])
         hits = []
         for i, title, text in self.iter_chapters(book, toc):
-            text = rep(text)
+            title = rep(title)
+            text = title + '\n' + rep(text)  # 章节名不在正文里，也要能搜到
             for m in pat.finditer(text):
                 a, b = max(0, m.start() - 30), m.end() + 30
-                hits.append((i, rep(title), ' '.join(text[a:m.start()].split()), m.group(0),
+                hits.append((i, title, ' '.join(text[a:m.start()].split()), m.group(0),
                              ' '.join(text[m.end():b].split())))
                 if len(hits) >= limit:
                     return hits, True
@@ -530,4 +545,5 @@ class Library:
             self._scan_lock.release()
             if log:
                 log(st)
+        self.fulltext.update()  # 未启用全文索引时什么也不做
         return True

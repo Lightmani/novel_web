@@ -33,6 +33,7 @@ h2 { font-size: 18px; margin: 28px 0 10px; display: flex; align-items: baseline;
 .more { margin-left: auto; font-size: 14px; font-weight: 400; }
 .m { color: var(--muted); font-size: 13px; margin-top: 2px; }
 .m a { color: inherit; }
+.m.more a { color: var(--accent); }
 
 /* 表单与按钮 */
 input[type="search"], input[type="password"], input[type="number"], input[type="text"], select {
@@ -49,7 +50,8 @@ button:disabled { opacity: .5; cursor: default; }
 .btn.pri { background: var(--accent); border-color: var(--accent); color: var(--accent-fg); }
 .sbox, .bigsearch, .find { display: flex; }
 .sbox input, .bigsearch input, .find input { flex: 1; border-radius: 6px 0 0 6px; }
-.sbox button, .bigsearch button, .find button { border-radius: 0 6px 6px 0; border-left: 0; }
+.sbox button, .bigsearch button, .find button { border-radius: 0; border-left: 0; white-space: nowrap; }
+.sbox button:last-child, .find button:last-child { border-radius: 0 6px 6px 0; }
 
 /* 顶栏 */
 header.top { background: var(--card); border-bottom: 1px solid var(--line); }
@@ -63,7 +65,8 @@ header nav a { color: var(--fg); }
 /* 首页与列表 */
 .bigsearch { margin: 12px 0 8px; }
 .bigsearch input { font-size: 17px; padding: 10px 14px; border-radius: 8px 0 0 8px; }
-.bigsearch button { border-radius: 0 8px 8px 0; padding: 0 20px; }
+.bigsearch button { padding: 0 20px; }
+.bigsearch button:last-child { border-radius: 0 8px 8px 0; }
 .books, .plist { list-style: none; padding: 0; margin: 0; }
 .books li { padding: 12px 0; border-bottom: 1px solid var(--line); }
 .books .t, .plist .t { font-size: 17px; font-weight: 600; color: var(--fg); }
@@ -71,6 +74,9 @@ header nav a { color: var(--fg); }
   margin: 4px 0 0; color: var(--muted); font-size: 14px;
   display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden;
 }
+.books .s { margin: 6px 0 0; font-size: 14px; }
+.books .s a { color: var(--muted); }
+.books .s mark { color: var(--fg); }
 .plist li { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 10px 0; border-bottom: 1px solid var(--line); }
 .plist li > div:first-child { min-width: 0; }
 .acts { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
